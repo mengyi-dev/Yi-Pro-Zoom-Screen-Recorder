@@ -9,6 +9,12 @@
 
 A Windows desktop screen recorder built with Python, Tkinter, `mss`, and OpenCV that captures a **smooth auto-zooming virtual camera** around your mouse clicks — producing polished product demos, walkthroughs, and vertical (`9:16`) or landscape (`16:9`) MP4 videos without manual keyframing.
 
+## Live Preview
+
+<p align="center">
+  <img src="./assets/preview.gif" alt="Yi Pro Zoom Screen Recorder Smart Zoom and click ripple preview" width="840" />
+</p>
+
 ---
 
 ## Features

@@ -170,6 +170,14 @@ class TestFrameRenderAndMp4Pipeline(unittest.TestCase):
             cap.release()
             self.assertEqual(frame_count, len(styles))
 
+    def test_preview_gif_asset_exists_and_is_valid(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        gif_path = os.path.join(repo_root, "assets", "preview.gif")
+        self.assertTrue(os.path.exists(gif_path), "Missing assets/preview.gif")
+        with open(gif_path, "rb") as fh:
+            header = fh.read(6)
+        self.assertIn(header, (b"GIF87a", b"GIF89a"))
+
 
 if __name__ == "__main__":
     unittest.main()
