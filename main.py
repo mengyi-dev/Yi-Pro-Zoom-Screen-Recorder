@@ -1,10 +1,11 @@
-import os
-import time
 import datetime
+import os
 import threading
+import time
 from collections import deque
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import filedialog, messagebox, ttk
+
 import cv2
 import mss
 import numpy as np
@@ -16,18 +17,73 @@ pyautogui.FAILSAFE = False
 
 # Mouse click listener fallback (win32api / ctypes)
 try:
-    import win32api
-    import win32con
+    import win32api  # type: ignore
 
     def is_mouse_button_down(btn_code):
         return bool(win32api.GetAsyncKeyState(btn_code) & 0x8000)
+
 except ImportError:
     import ctypes
 
-    user32 = ctypes.windll.user32
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
 
     def is_mouse_button_down(btn_code):
+        if user32 is None:
+            return False
         return bool(user32.GetAsyncKeyState(btn_code) & 0x8000)
+
+
+ZOOM_TIMINGS = {
+    "Slow (Gentle & Relaxed)": (3.0, 2.0, 2.0),
+    "Normal (Smooth)": (2.0, 1.5, 1.5),
+    "Fast (Snappy)": (1.2, 0.8, 0.8),
+    "Instant (Jump)": (0.4, 0.6, 0.4),
+}
+
+SPEED_MULTIPLIERS = {
+    "0.5x (Slow Motion)": 0.5,
+    "0.75x (Relaxed)": 0.75,
+    "1.0x (Normal Real-Time)": 1.0,
+    "1.25x (Fast)": 1.25,
+    "1.5x (1.5x Speed)": 1.5,
+    "2.0x (Double Speed)": 2.0,
+}
+
+LERP_WEIGHTS = {
+    "Instant (Snap)": 1.0,
+    "Fast": 0.30,
+    "Medium (Smooth)": 0.15,
+    "Ultra Smooth (Cinematic)": 0.08,
+}
+
+
+def parse_resolution_preset(preset):
+    """Map a UI resolution preset string to an (out_w, out_h) pixel tuple."""
+    is_1080 = "1080p" in preset or "1080x1920" in preset
+    is_landscape = "Landscape" in preset
+    if is_1080:
+        return (1920, 1080) if is_landscape else (1080, 1920)
+    return (1280, 720) if is_landscape else (720, 1280)
+
+
+def resolve_zoom_timings(zoom_speed_mode):
+    """Return (t_pre, t_hold, t_out) seconds for a zoom speed label."""
+    return ZOOM_TIMINGS.get(zoom_speed_mode, (2.0, 1.5, 1.5))
+
+
+def resolve_video_speed(video_speed_mode):
+    """Return playback speed multiplier for a video speed label."""
+    return SPEED_MULTIPLIERS.get(video_speed_mode, 1.0)
+
+
+def resolve_lerp_weight(smooth_mode):
+    """Return camera pan interpolation alpha in (0, 1]."""
+    return LERP_WEIGHTS.get(smooth_mode, 0.15)
+
+
+def compute_writer_fps(fps, speed_mult):
+    """Clamp effective output writer FPS to a valid MP4 range [10, 120]."""
+    return max(10, min(120, int(round(fps * speed_mult))))
 
 
 class MouseTracker:
@@ -76,7 +132,7 @@ class MouseTracker:
 
 def smoothstep(p):
     """Cubic smoothstep easing curve for natural ease-in ease-out transitions."""
-    p = max(0.0, min(1.0, p))
+    p = max(0.0, min(1.0, float(p)))
     return p * p * (3.0 - 2.0 * p)
 
 
@@ -90,27 +146,29 @@ def compute_smart_zoom(
     default_target=(960, 540),
 ):
     """
-    Computes zoom factor, transition weight [0..1], camera target, and active click time
+    Compute zoom factor, transition weight [0..1], camera target, and active click time
     for a given frame timestamp t.
     """
+    safe_target_zoom = max(1.0, float(target_zoom))
+    safe_pre = max(0.0, float(t_pre))
+    safe_hold = max(0.0, float(t_hold))
+    safe_out = max(0.0, float(t_out))
+
     best_weight = 0.0
     best_target = default_target
     active_click = None
 
     for t_k, cx, cy in clicks:
-        if t_k - t_pre <= t < t_k:
-            # 1. Pre-click zoom-in (lead time before click)
-            p = (t - (t_k - t_pre)) / t_pre
+        if safe_pre > 0.0 and (t_k - safe_pre <= t < t_k):
+            p = (t - (t_k - safe_pre)) / safe_pre
             w = smoothstep(p)
             tgt = (cx, cy)
-        elif t_k <= t <= t_k + t_hold:
-            # 2. Hold at peak zoom on click
+        elif t_k <= t <= t_k + safe_hold:
             w = 1.0
             tgt = (cx, cy)
             active_click = t_k
-        elif t_k + t_hold < t <= t_k + t_hold + t_out:
-            # 3. Zoom-out back to normal view
-            p = (t - (t_k + t_hold)) / t_out
+        elif safe_out > 0.0 and (t_k + safe_hold < t <= t_k + safe_hold + safe_out):
+            p = (t - (t_k + safe_hold)) / safe_out
             w = 1.0 - smoothstep(p)
             tgt = (cx, cy)
         else:
@@ -120,17 +178,21 @@ def compute_smart_zoom(
         if w > best_weight:
             best_weight = w
             best_target = tgt
-            if t_k <= t <= t_k + t_hold:
+            if t_k <= t <= t_k + safe_hold:
                 active_click = t_k
 
-    zoom = 1.0 + (target_zoom - 1.0) * best_weight
+    zoom = 1.0 + (safe_target_zoom - 1.0) * best_weight
     return zoom, best_weight, best_target, active_click
 
 
 def get_crop_dimensions(screen_w, screen_h, out_w, out_h, current_zoom):
     """
-    Calculates crop width and height strictly preserving the out_w : out_h aspect ratio.
+    Calculate crop width and height strictly preserving the out_w : out_h aspect ratio.
     """
+    if screen_w <= 0 or screen_h <= 0 or out_w <= 0 or out_h <= 0:
+        raise ValueError("Screen and output dimensions must be positive integers.")
+
+    safe_zoom = max(1.0, float(current_zoom))
     screen_aspect = screen_w / screen_h
     out_aspect = out_w / out_h
 
@@ -141,9 +203,153 @@ def get_crop_dimensions(screen_w, screen_h, out_w, out_h, current_zoom):
         max_crop_w = screen_w
         max_crop_h = int(screen_w / out_aspect)
 
-    crop_w = max(32, min(screen_w, int(max_crop_w / current_zoom)))
-    crop_h = max(32, min(screen_h, int(max_crop_h / current_zoom)))
+    crop_w = max(32, min(screen_w, int(max_crop_w / safe_zoom)))
+    crop_h = max(32, min(screen_h, int(max_crop_h / safe_zoom)))
     return crop_w, crop_h
+
+
+def clamp_crop_origin(cam_x, cam_y, crop_w, crop_h, screen_w, screen_h):
+    """Compute top-left crop origin centered on (cam_x, cam_y), clamped to screen bounds."""
+    left = int(cam_x - (crop_w // 2))
+    top = int(cam_y - (crop_h // 2))
+    left = max(0, min(left, screen_w - crop_w))
+    top = max(0, min(top, screen_h - crop_h))
+    return left, top
+
+
+def screen_to_output_coords(x, y, left, top, crop_w, crop_h, out_w, out_h):
+    """Transform global screen coordinates into output video pixel coordinates."""
+    rel_x = x - left
+    rel_y = y - top
+    scale_x = out_w / crop_w
+    scale_y = out_h / crop_h
+    return int(rel_x * scale_x), int(rel_y * scale_y)
+
+
+def draw_cursor_and_ripples(
+    frame_bgr,
+    f_time,
+    f_mx,
+    f_my,
+    left,
+    top,
+    crop_w,
+    crop_h,
+    out_w,
+    out_h,
+    cursor_style,
+    show_ripple,
+    clicks_list,
+):
+    """Render synthetic cursor and optional expanding click ripple onto frame_bgr in-place."""
+    if "Hidden" in cursor_style:
+        return frame_bgr
+
+    cursor_x, cursor_y = screen_to_output_coords(
+        f_mx, f_my, left, top, crop_w, crop_h, out_w, out_h
+    )
+
+    if show_ripple:
+        for t_k, cx, cy in clicks_list:
+            dt_click = f_time - t_k
+            if 0.0 <= dt_click <= 0.35:
+                prog = dt_click / 0.35
+                radius = int(8 + 22 * prog)
+                rcx, rcy = screen_to_output_coords(
+                    cx, cy, left, top, crop_w, crop_h, out_w, out_h
+                )
+                if 0 <= rcx < out_w and 0 <= rcy < out_h:
+                    cv2.circle(
+                        frame_bgr,
+                        (rcx, rcy),
+                        radius,
+                        (0, 215, 255),
+                        2,
+                        lineType=cv2.LINE_AA,
+                    )
+                    if prog < 0.25:
+                        cv2.circle(
+                            frame_bgr,
+                            (rcx, rcy),
+                            5,
+                            (0, 255, 255),
+                            -1,
+                            lineType=cv2.LINE_AA,
+                        )
+
+    if 0 <= cursor_x < out_w and 0 <= cursor_y < out_h:
+        if "Arrow" in cursor_style:
+            cursor_scale = 1.3
+            arrow_points = np.array(
+                [
+                    [0, 0],
+                    [0, 22],
+                    [6, 17],
+                    [10, 27],
+                    [14, 25],
+                    [10, 15],
+                    [18, 15],
+                ],
+                dtype=np.float32,
+            )
+            arrow_points = (arrow_points * cursor_scale) + np.array(
+                [cursor_x, cursor_y]
+            )
+            arrow_points = arrow_points.astype(np.int32)
+            pts = arrow_points.reshape((-1, 1, 2))
+
+            shadow_pts = arrow_points + np.array([3, 4])
+            cv2.fillPoly(
+                frame_bgr,
+                [shadow_pts.reshape((-1, 1, 2))],
+                (40, 40, 40),
+                lineType=cv2.LINE_AA,
+            )
+
+            if "White" in cursor_style:
+                cv2.fillPoly(frame_bgr, [pts], (255, 255, 255), lineType=cv2.LINE_AA)
+                cv2.polylines(
+                    frame_bgr,
+                    [pts],
+                    isClosed=True,
+                    color=(0, 0, 0),
+                    thickness=2,
+                    lineType=cv2.LINE_AA,
+                )
+            elif "Black" in cursor_style:
+                cv2.fillPoly(frame_bgr, [pts], (40, 40, 40), lineType=cv2.LINE_AA)
+                cv2.polylines(
+                    frame_bgr,
+                    [pts],
+                    isClosed=True,
+                    color=(255, 255, 255),
+                    thickness=2,
+                    lineType=cv2.LINE_AA,
+                )
+
+        elif "Yellow" in cursor_style:
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 18, (0, 215, 255), -1, lineType=cv2.LINE_AA
+            )
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 10, (30, 30, 30), 2, lineType=cv2.LINE_AA
+            )
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 4, (255, 255, 255), -1, lineType=cv2.LINE_AA
+            )
+
+        elif "Laser" in cursor_style:
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 14, (0, 0, 200), -1, lineType=cv2.LINE_AA
+            )
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 7, (50, 50, 255), -1, lineType=cv2.LINE_AA
+            )
+            cv2.circle(
+                frame_bgr, (cursor_x, cursor_y), 2, (255, 255, 255), -1, lineType=cv2.LINE_AA
+            )
+
+    return frame_bgr
 
 
 class ProductionScreenRecorderApp:
@@ -166,6 +372,13 @@ class ProductionScreenRecorderApp:
 
         # Handle app closure safely to avoid video file corruption
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+    def _set_status_safe(self, text):
+        """Schedule a status label update safely on the Tk main thread."""
+        try:
+            self.root.after(0, self.status_var.set, text)
+        except tk.TclError:
+            pass
 
     def build_ui(self):
         main_frame = ttk.Frame(self.root, padding="18")
@@ -226,9 +439,7 @@ class ProductionScreenRecorderApp:
         ttk.Label(main_frame, text="Zoom Mode:").grid(
             row=5, column=0, sticky=tk.W, pady=3
         )
-        self.zoom_mode_var = tk.StringVar(
-            value="Smart Zoom on Click (2s Before)"
-        )
+        self.zoom_mode_var = tk.StringVar(value="Smart Zoom on Click (2s Before)")
         zoom_mode_dropdown = ttk.Combobox(
             main_frame,
             textvariable=self.zoom_mode_var,
@@ -269,12 +480,7 @@ class ProductionScreenRecorderApp:
         zoom_speed_dropdown = ttk.Combobox(
             main_frame,
             textvariable=self.zoom_speed_var,
-            values=[
-                "Normal (Smooth)",
-                "Slow (Gentle & Relaxed)",
-                "Fast (Snappy)",
-                "Instant (Jump)",
-            ],
+            values=list(ZOOM_TIMINGS.keys()),
             state="readonly",
         )
         zoom_speed_dropdown.grid(row=7, column=1, sticky=tk.EW, pady=3)
@@ -415,7 +621,7 @@ class ProductionScreenRecorderApp:
             messagebox.showerror("Error", "Please select a valid output file path.")
             return
 
-        if not output_file.endswith(".mp4"):
+        if not output_file.lower().endswith(".mp4"):
             output_file += ".mp4"
             self.file_var.set(output_file)
 
@@ -423,11 +629,26 @@ class ProductionScreenRecorderApp:
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
 
+        # Snapshot all Tk variables on the main thread before starting the worker
+        config = {
+            "preset": self.preset_var.get(),
+            "zoom_mode": self.zoom_mode_var.get(),
+            "target_zoom": max(1.0, float(self.zoom_var.get())),
+            "fps": int(self.fps_var.get()),
+            "output_file": output_file,
+            "cursor_style": self.cursor_style_var.get(),
+            "show_ripple": bool(self.ripple_var.get()),
+            "zoom_speed_mode": self.zoom_speed_var.get(),
+            "video_speed_mode": self.video_speed_var.get(),
+            "smooth_mode": self.smooth_var.get(),
+        }
+
         self.is_recording = True
         self.start_btn.config(state=tk.DISABLED)
 
-        self.record_thread = threading.Thread(target=self.record_workflow)
-        self.record_thread.daemon = True
+        self.record_thread = threading.Thread(
+            target=self.record_workflow, args=(config,), daemon=True
+        )
         self.record_thread.start()
 
     def stop_recording(self):
@@ -435,70 +656,34 @@ class ProductionScreenRecorderApp:
         self.status_var.set("Status: Finalizing and saving video...")
         self.stop_btn.config(state=tk.DISABLED)
 
-    def record_workflow(self):
+    def record_workflow(self, config):
         mouse_tracker = MouseTracker()
         out = None
         try:
             # --- COUNTDOWN ---
             for i in range(3, 0, -1):
                 if not self.is_recording:
+                    self.root.after(0, lambda: self.start_btn.config(state=tk.NORMAL))
                     return
-                self.status_var.set(f"Status: Starting in {i} seconds...")
+                self._set_status_safe(f"Status: Starting in {i} seconds...")
                 time.sleep(1)
 
             self.root.after(0, lambda: self.stop_btn.config(state=tk.NORMAL))
             self.start_timestamp = time.time()
 
-            # --- RESOLUTION PARSING ---
-            preset = self.preset_var.get()
-            if "1080p" in preset or "1080x1920" in preset:
-                out_w, out_h = (
-                    (1920, 1080) if "Landscape" in preset else (1080, 1920)
-                )
-            else:
-                out_w, out_h = (1280, 720) if "Landscape" in preset else (720, 1280)
+            # --- PARSE SNAPSHOTTED CONFIG ---
+            out_w, out_h = parse_resolution_preset(config["preset"])
+            zoom_mode = config["zoom_mode"]
+            target_zoom = config["target_zoom"]
+            fps = max(1, config["fps"])
+            output_file = config["output_file"]
+            cursor_style = config["cursor_style"]
+            show_ripple = config["show_ripple"]
 
-            zoom_mode = self.zoom_mode_var.get()
-            target_zoom = max(1.0, self.zoom_var.get())
-            fps = self.fps_var.get()
-            output_file = self.file_var.get()
-            cursor_style = self.cursor_style_var.get()
-            show_ripple = self.ripple_var.get()
-
-            # --- ZOOM SPEED TIMING PARSING ---
-            zoom_speed_mode = self.zoom_speed_var.get()
-            zoom_timings = {
-                "Slow (Gentle & Relaxed)": (3.0, 2.0, 2.0),
-                "Normal (Smooth)": (2.0, 1.5, 1.5),
-                "Fast (Snappy)": (1.2, 0.8, 0.8),
-                "Instant (Jump)": (0.4, 0.6, 0.4),
-            }
-            t_pre, t_hold, t_out = zoom_timings.get(
-                zoom_speed_mode, (2.0, 1.5, 1.5)
-            )
-
-            # --- VIDEO SPEED MULTIPLIER PARSING ---
-            video_speed_mode = self.video_speed_var.get()
-            speed_multipliers = {
-                "0.5x (Slow Motion)": 0.5,
-                "0.75x (Relaxed)": 0.75,
-                "1.0x (Normal Real-Time)": 1.0,
-                "1.25x (Fast)": 1.25,
-                "1.5x (1.5x Speed)": 1.5,
-                "2.0x (Double Speed)": 2.0,
-            }
-            speed_mult = speed_multipliers.get(video_speed_mode, 1.0)
-            writer_fps = max(10, min(120, int(round(fps * speed_mult))))
-
-            # --- PAN SMOOTHING WEIGHTS (LERP) ---
-            smooth_mode = self.smooth_var.get()
-            lerp_weights = {
-                "Instant (Snap)": 1.0,
-                "Fast": 0.30,
-                "Medium (Smooth)": 0.15,
-                "Ultra Smooth (Cinematic)": 0.08,
-            }
-            alpha = lerp_weights.get(smooth_mode, 0.15)
+            t_pre, t_hold, t_out = resolve_zoom_timings(config["zoom_speed_mode"])
+            speed_mult = resolve_video_speed(config["video_speed_mode"])
+            writer_fps = compute_writer_fps(fps, speed_mult)
+            alpha = resolve_lerp_weight(config["smooth_mode"])
 
             screen_w, screen_h = pyautogui.size()
             screen_monitor = {
@@ -511,12 +696,13 @@ class ProductionScreenRecorderApp:
             # --- INITIALIZE RECORDING ENGINE ---
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             out = cv2.VideoWriter(output_file, fourcc, writer_fps, (out_w, out_h))
-            sct = mss.mss()
+            if not out.isOpened():
+                raise RuntimeError(
+                    f"Could not open MP4 VideoWriter for output path: {output_file}"
+                )
 
-            # Camera center coordinates [cam_x, cam_y]
             cam_center = [screen_w / 2.0, screen_h / 2.0]
 
-            # Setup Lookahead Frame Buffer
             if "Smart Zoom" in zoom_mode:
                 buffer_capacity = max(1, int(fps * t_pre))
             else:
@@ -526,9 +712,8 @@ class ProductionScreenRecorderApp:
             mouse_tracker.start()
 
             def render_and_write(f_time, raw_bgra, f_mx, f_my, clicks_list):
-                # 1. Calculate Zoom and Target
                 if "Smart Zoom" in zoom_mode:
-                    cur_zoom, weight, tgt, active_clk = compute_smart_zoom(
+                    cur_zoom, weight, tgt, _ = compute_smart_zoom(
                         f_time,
                         clicks_list,
                         target_zoom=target_zoom,
@@ -537,221 +722,84 @@ class ProductionScreenRecorderApp:
                         t_out=t_out,
                         default_target=(screen_w / 2.0, screen_h / 2.0),
                     )
-                    if weight > 0:
-                        target_x, target_y = tgt
-                    else:
-                        target_x, target_y = screen_w / 2.0, screen_h / 2.0
+                    target_x, target_y = (
+                        tgt if weight > 0 else (screen_w / 2.0, screen_h / 2.0)
+                    )
                 elif "Always" in zoom_mode:
                     cur_zoom = target_zoom
                     target_x, target_y = float(f_mx), float(f_my)
-                else:  # Full Screen (No Zoom)
+                else:
                     cur_zoom = 1.0
                     target_x, target_y = screen_w / 2.0, screen_h / 2.0
 
-                # 2. Smooth camera movement
                 cam_center[0] += (target_x - cam_center[0]) * alpha
                 cam_center[1] += (target_y - cam_center[1]) * alpha
 
-                # 3. Calculate Crop Bounds preserving aspect ratio
                 crop_w, crop_h = get_crop_dimensions(
                     screen_w, screen_h, out_w, out_h, cur_zoom
                 )
-                left = int(cam_center[0] - (crop_w // 2))
-                top = int(cam_center[1] - (crop_h // 2))
-                left = max(0, min(left, screen_w - crop_w))
-                top = max(0, min(top, screen_h - crop_h))
+                left, top = clamp_crop_origin(
+                    cam_center[0], cam_center[1], crop_w, crop_h, screen_w, screen_h
+                )
 
-                # 4. Crop first, then convert BGRA to BGR (optimal memory & CPU performance)
                 cropped_bgra = raw_bgra[top : top + crop_h, left : left + crop_w]
                 cropped_bgr = cv2.cvtColor(cropped_bgra, cv2.COLOR_BGRA2BGR)
                 frame_resized = cv2.resize(
                     cropped_bgr, (out_w, out_h), interpolation=cv2.INTER_LINEAR
                 )
 
-                # 5. Draw Synthetic Cursor & Click Effects
-                if "Hidden" not in cursor_style:
-                    rel_x = f_mx - left
-                    rel_y = f_my - top
-                    scale_x = out_w / crop_w
-                    scale_y = out_h / crop_h
-                    cursor_x = int(rel_x * scale_x)
-                    cursor_y = int(rel_y * scale_y)
-
-                    # Click Ripple Indicator
-                    if show_ripple:
-                        for t_k, cx, cy in clicks_list:
-                            dt_click = f_time - t_k
-                            if 0.0 <= dt_click <= 0.35:
-                                prog = dt_click / 0.35
-                                radius = int(8 + 22 * prog)
-                                r_rel_x = cx - left
-                                r_rel_y = cy - top
-                                rcx = int(r_rel_x * scale_x)
-                                rcy = int(r_rel_y * scale_y)
-                                if 0 <= rcx < out_w and 0 <= rcy < out_h:
-                                    cv2.circle(
-                                        frame_resized,
-                                        (rcx, rcy),
-                                        radius,
-                                        (0, 215, 255),
-                                        2,
-                                        lineType=cv2.LINE_AA,
-                                    )
-                                    if prog < 0.25:
-                                        cv2.circle(
-                                            frame_resized,
-                                            (rcx, rcy),
-                                            5,
-                                            (0, 255, 255),
-                                            -1,
-                                            lineType=cv2.LINE_AA,
-                                        )
-
-                    # Synthetic Cursor Icon
-                    if 0 <= cursor_x < out_w and 0 <= cursor_y < out_h:
-                        if "Arrow" in cursor_style:
-                            cursor_scale = 1.3
-                            arrow_points = np.array(
-                                [
-                                    [0, 0],
-                                    [0, 22],
-                                    [6, 17],
-                                    [10, 27],
-                                    [14, 25],
-                                    [10, 15],
-                                    [18, 15],
-                                ],
-                                dtype=np.float32,
-                            )
-                            arrow_points = (arrow_points * cursor_scale) + np.array(
-                                [cursor_x, cursor_y]
-                            )
-                            arrow_points = arrow_points.astype(np.int32)
-                            pts = arrow_points.reshape((-1, 1, 2))
-
-                            # Shadow
-                            shadow_pts = arrow_points + np.array([3, 4])
-                            cv2.fillPoly(
-                                frame_resized,
-                                [shadow_pts.reshape((-1, 1, 2))],
-                                (40, 40, 40),
-                                lineType=cv2.LINE_AA,
-                            )
-
-                            if "White" in cursor_style:
-                                cv2.fillPoly(
-                                    frame_resized, [pts], (255, 255, 255), lineType=cv2.LINE_AA
-                                )
-                                cv2.polylines(
-                                    frame_resized,
-                                    [pts],
-                                    isClosed=True,
-                                    color=(0, 0, 0),
-                                    thickness=2,
-                                    lineType=cv2.LINE_AA,
-                                )
-                            elif "Black" in cursor_style:
-                                cv2.fillPoly(
-                                    frame_resized, [pts], (40, 40, 40), lineType=cv2.LINE_AA
-                                )
-                                cv2.polylines(
-                                    frame_resized,
-                                    [pts],
-                                    isClosed=True,
-                                    color=(255, 255, 255),
-                                    thickness=2,
-                                    lineType=cv2.LINE_AA,
-                                )
-
-                        elif "Yellow" in cursor_style:
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                18,
-                                (0, 215, 255),
-                                -1,
-                                lineType=cv2.LINE_AA,
-                            )
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                10,
-                                (30, 30, 30),
-                                2,
-                                lineType=cv2.LINE_AA,
-                            )
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                4,
-                                (255, 255, 255),
-                                -1,
-                                lineType=cv2.LINE_AA,
-                            )
-
-                        elif "Laser" in cursor_style:
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                14,
-                                (0, 0, 200),
-                                -1,
-                                lineType=cv2.LINE_AA,
-                            )
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                7,
-                                (50, 50, 255),
-                                -1,
-                                lineType=cv2.LINE_AA,
-                            )
-                            cv2.circle(
-                                frame_resized,
-                                (cursor_x, cursor_y),
-                                2,
-                                (255, 255, 255),
-                                -1,
-                                lineType=cv2.LINE_AA,
-                            )
-
+                draw_cursor_and_ripples(
+                    frame_resized,
+                    f_time,
+                    f_mx,
+                    f_my,
+                    left,
+                    top,
+                    crop_w,
+                    crop_h,
+                    out_w,
+                    out_h,
+                    cursor_style,
+                    show_ripple,
+                    clicks_list,
+                )
                 out.write(frame_resized)
 
             # --- MAIN RECORDING LOOP WITH REAL-TIME CLOCK PACING ---
             target_interval = 1.0 / fps
             next_frame_time = time.time()
+            last_elapsed_sec = -1
 
-            while self.is_recording:
-                now = time.time()
-                if now < next_frame_time:
-                    time.sleep(max(0.0005, next_frame_time - now))
-                    continue
+            with mss.mss() as sct:
+                while self.is_recording:
+                    now = time.time()
+                    if now < next_frame_time:
+                        time.sleep(max(0.0005, next_frame_time - now))
+                        continue
 
-                loop_start = now
-                next_frame_time += target_interval
-                # Drift compensation
-                if now - next_frame_time > target_interval * 2:
-                    next_frame_time = now + target_interval
+                    loop_start = now
+                    next_frame_time += target_interval
+                    if now - next_frame_time > target_interval * 2:
+                        next_frame_time = now + target_interval
 
-                # Update live elapsed time in UI
-                elapsed = int(loop_start - self.start_timestamp)
-                mins, secs = divmod(elapsed, 60)
-                self.status_var.set(
-                    f"🔴 Recording... [{mins:02d}:{secs:02d}] (Press Stop when done)"
-                )
+                    elapsed = int(loop_start - self.start_timestamp)
+                    if elapsed != last_elapsed_sec:
+                        last_elapsed_sec = elapsed
+                        mins, secs = divmod(elapsed, 60)
+                        self._set_status_safe(
+                            f"🔴 Recording... [{mins:02d}:{secs:02d}] (Press Stop when done)"
+                        )
 
-                # Capture full screen and mouse coordinate
-                sct_img = sct.grab(screen_monitor)
-                frame_bgra = np.array(sct_img)
-                mx, my = pyautogui.position()
+                    sct_img = sct.grab(screen_monitor)
+                    frame_bgra = np.array(sct_img)
+                    mx, my = pyautogui.position()
 
-                frame_buffer.append((loop_start, frame_bgra, mx, my))
+                    frame_buffer.append((loop_start, frame_bgra, mx, my))
 
-                # Process oldest frame once lookahead buffer is filled
-                if len(frame_buffer) > buffer_capacity:
-                    f_time, f_bgra, f_mx, f_my = frame_buffer.popleft()
-                    clicks = mouse_tracker.get_clicks()
-                    render_and_write(f_time, f_bgra, f_mx, f_my, clicks)
+                    if len(frame_buffer) > buffer_capacity:
+                        f_time, f_bgra, f_mx, f_my = frame_buffer.popleft()
+                        clicks = mouse_tracker.get_clicks()
+                        render_and_write(f_time, f_bgra, f_mx, f_my, clicks)
 
             # --- FLUSH REMAINING BUFFERED FRAMES ---
             mouse_tracker.stop()
@@ -764,20 +812,18 @@ class ProductionScreenRecorderApp:
                 render_and_write(f_time, f_bgra, f_mx, f_my, clicks)
                 buf_idx += 1
                 if total_buf > 0 and buf_idx % 10 == 0:
-                    self.status_var.set(
+                    self._set_status_safe(
                         f"Status: Finalizing video ({buf_idx}/{total_buf} frames)..."
                     )
 
             out.release()
             out = None
 
-            # Reset filename for next recording
             new_timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             new_default_path = os.path.join(
                 os.path.dirname(output_file), f"Recording_{new_timestamp}.mp4"
             )
             self.root.after(0, lambda: self.file_var.set(new_default_path))
-
             self.root.after(0, self.on_recording_finished, output_file)
 
         except Exception as e:
@@ -794,7 +840,6 @@ class ProductionScreenRecorderApp:
         self.start_btn.config(state=tk.NORMAL)
         self.status_var.set("Status: Recording saved successfully!")
 
-        # Open the output folder automatically on Windows
         try:
             os.startfile(os.path.dirname(filename))
         except Exception:
